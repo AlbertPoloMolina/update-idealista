@@ -54,7 +54,9 @@ LOCATIONS = {
         "csv_path": "historial_idealista_cordoba.csv",
         "geojson_path": None,
         "operations": ("sale",),
-        "since": SINCE_LAST_TWO_DAYS,
+        "since_date": SINCE_LAST_TWO_DAYS,
+        "order": "publicationDate",
+        "sort": SORT,
         "max_pages": DEFAULT_MAX_PAGES,
         "unique_properties": True,
     },
@@ -83,23 +85,25 @@ def define_search_url(
     page: int,
     center: str,
     distance: str,
-    since: str | None = None
+    since_date: str | None = None,
+    order: str = ORDER,
+    sort: str = SORT,
 ) -> str:
     url = (
         BASE_URL
         + COUNTRY
         + '/search?operation=' + operation
         + '&maxItems=' + MAX_ITEMS
-        + '&order=' + ORDER
+        + '&order=' + order
         + '&center=' + center
         + '&distance=' + distance
         + '&propertyType=' + PROPERTY_TYPE
-        + '&sort=' + SORT
+        + '&sort=' + sort
         + f'&numPage={page}'
         + '&language=' + LANGUAGE
     )
-    if since is not None:
-        url += '&since=' + since
+    if since_date is not None:
+        url += '&sinceDate=' + since_date
     return url
 
 
@@ -127,10 +131,27 @@ def search_api(url: str, token: str, session: requests.Session | None = None, ma
                 else:
                     raise IdealistaQuotaError(f"HTTP 429 - Cuota mensual agotada o exceso de peticiones: {error_msg}")
 
+            if 400 <= response.status_code < 500:
+                error_body = response.text[:300]
+                print(f"   ❌ Error cliente HTTP {response.status_code}: {error_body}")
+                raise requests.exceptions.HTTPError(
+                    f"HTTP {response.status_code}: {error_body}",
+                    response=response,
+                )
+
             response.raise_for_status()
             return json.loads(response.text)
         except IdealistaQuotaError:
             raise
+        except requests.exceptions.HTTPError as http_err:
+            if http_err.response is not None and 400 <= http_err.response.status_code < 500:
+                raise
+            if attempt < max_retries - 1:
+                wait_time = (attempt + 1) * 3
+                print(f"   ⚠️ Error HTTP ({http_err}). Reintentando en {wait_time}s ({attempt + 1}/{max_retries})...")
+                time.sleep(wait_time)
+            else:
+                raise http_err
         except requests.exceptions.RequestException as req_err:
             if attempt < max_retries - 1:
                 wait_time = (attempt + 1) * 3
@@ -159,7 +180,9 @@ def get_all_results(
     distance: str,
     session: requests.Session | None = None,
     max_pages: int | None = DEFAULT_MAX_PAGES,
-    since: str | None = None
+    since_date: str | None = None,
+    order: str = ORDER,
+    sort: str = SORT,
 ) -> pd.DataFrame:
     page = 1
     all_dfs = []
@@ -177,7 +200,15 @@ def get_all_results(
             break
         visited_pages.add(page)
 
-        url = define_search_url(operation, page, center, distance, since=since)
+        url = define_search_url(
+            operation,
+            page,
+            center,
+            distance,
+            since_date=since_date,
+            order=order,
+            sort=sort,
+        )
         try:
             results = search_api(url, token, session=session)
         except IdealistaQuotaError:
@@ -188,6 +219,8 @@ def get_all_results(
             break
 
         if 'elementList' not in results or not results['elementList']:
+            total_items = results.get('total', 0)
+            print(f"   • [{operation}] página {page}: sin resultados (total API: {total_items})")
             break
 
         df = results_to_df(results, operation)
@@ -201,6 +234,9 @@ def get_all_results(
             total_pages = 1
             actual_page = page
 
+        total_items = results.get('total', '?')
+        print(f"   • [{operation}] página {actual_page}/{total_pages} (total API: {total_items}, obtenidos en página: {len(df)})")
+
         if actual_page >= total_pages:
             break
 
@@ -211,6 +247,48 @@ def get_all_results(
         return pd.DataFrame()
 
     return pd.concat(all_dfs, ignore_index=True)
+
+
+def _normalize_property_code(value) -> str | None:
+    if pd.isna(value):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    code = str(value).strip()
+    return code if code else None
+
+
+def _dedupe_unique_property_codes(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    if "propertyCode" not in df.columns:
+        raise KeyError("Los datos del CSV no contienen la columna 'propertyCode'")
+    norm_codes = df["propertyCode"].map(_normalize_property_code)
+    has_code = norm_codes.notna()
+    coded_mask = ~norm_codes[has_code].duplicated(keep="first")
+    keep_indices = coded_mask[coded_mask].index.union(df.index[~has_code])
+    return df.loc[df.index.isin(keep_indices)].copy()
+
+
+def _filter_new_unique_properties(existing_df: pd.DataFrame, new_df: pd.DataFrame) -> pd.DataFrame:
+    if new_df.empty:
+        return new_df
+    if "propertyCode" not in new_df.columns:
+        raise KeyError("Los datos nuevos no contienen la columna 'propertyCode'")
+
+    deduped_new = _dedupe_unique_property_codes(new_df)
+    if existing_df.empty:
+        return deduped_new
+    if "propertyCode" not in existing_df.columns:
+        raise KeyError("Los datos del CSV no contienen la columna 'propertyCode'")
+
+    existing_codes = {
+        code for code in existing_df["propertyCode"].map(_normalize_property_code)
+        if code is not None
+    }
+    new_codes = deduped_new["propertyCode"].map(_normalize_property_code)
+    is_new = new_codes.isna() | ~new_codes.isin(existing_codes)
+    return deduped_new.loc[is_new].copy()
 
 
 def update_csv(
@@ -226,6 +304,36 @@ def update_csv(
         return pd.DataFrame()
 
     old_data = pd.read_csv(csv_path, header=0, encoding='utf-8', low_memory=False) if file_exists else pd.DataFrame()
+
+    if unique_properties:
+        old_filtered = old_data
+        new_filtered = new_data
+        if operation_filter is not None:
+            if not old_filtered.empty:
+                if "operation" not in old_filtered.columns:
+                    raise KeyError("Los datos del CSV no contienen la columna 'operation'")
+                old_filtered = old_filtered[old_filtered["operation"] == operation_filter]
+            if not new_filtered.empty:
+                if "operation" not in new_filtered.columns:
+                    raise KeyError("Los datos nuevos no contienen la columna 'operation'")
+                new_filtered = new_filtered[new_filtered["operation"] == operation_filter]
+
+        old_deduped = _dedupe_unique_property_codes(old_filtered)
+        new_only = _filter_new_unique_properties(old_deduped, new_filtered)
+
+        if old_deduped.empty and new_only.empty:
+            if file_exists and len(old_data) > 0:
+                old_deduped.to_csv(csv_path, index=False, encoding='utf-8')
+            return old_deduped
+
+        changed = (not file_exists) or (len(old_deduped) != len(old_data)) or (not new_only.empty)
+        if not changed:
+            return old_deduped
+
+        combined = pd.concat([old_deduped, new_only], ignore_index=True) if not old_deduped.empty else new_only
+        combined.to_csv(csv_path, index=False, encoding='utf-8')
+        return combined
+
     combined = pd.concat([old_data, new_data], ignore_index=True) if file_exists else new_data
 
     if operation_filter is not None and not combined.empty:
@@ -233,14 +341,7 @@ def update_csv(
             raise KeyError("Los datos del CSV no contienen la columna 'operation'")
         combined = combined[combined["operation"] == operation_filter]
 
-    if unique_properties and not combined.empty:
-        if "propertyCode" not in combined.columns:
-            raise KeyError("Los datos del CSV no contienen la columna 'propertyCode'")
-        has_code = combined["propertyCode"].notna()
-        coded = combined.loc[has_code].drop_duplicates(subset=["propertyCode"], keep="last")
-        uncoded = combined.loc[~has_code]
-        combined = pd.concat([coded, uncoded]).sort_index()
-    elif not combined.empty:
+    if not combined.empty:
         combined.drop_duplicates(subset=["propertyCode", "updateDate"], inplace=True)
 
     if combined.empty and not file_exists:
@@ -376,7 +477,10 @@ def process_location(
 
     operations = location.get("operations", ("rent", "sale"))
     location_max_pages = max_pages if max_pages is not None else location.get("max_pages", DEFAULT_MAX_PAGES)
-    since = location.get("since")
+    since_date = location.get("since_date")
+    order = location.get("order", ORDER)
+    sort = location.get("sort", SORT)
+    unique_properties = location.get("unique_properties", False)
     result_frames = []
     for operation in operations:
         df_operation = get_all_results(
@@ -386,25 +490,44 @@ def process_location(
             distance,
             session=session,
             max_pages=location_max_pages,
-            since=since
+            since_date=since_date,
+            order=order,
+            sort=sort,
         )
         print(f"   • {'Alquiler' if operation == 'rent' else 'Venta'}: {len(df_operation)} propiedades obtenidas")
         result_frames.append(df_operation)
 
     df_total = pd.concat(result_frames, ignore_index=True) if result_frames else pd.DataFrame()
     operation_filter = operations[0] if len(operations) == 1 else None
+
+    df_summary_new = df_total
+    if unique_properties:
+        existing_df = (
+            pd.read_csv(csv_path, header=0, encoding='utf-8', low_memory=False)
+            if os.path.exists(csv_path)
+            else pd.DataFrame()
+        )
+        if operation_filter is not None and not existing_df.empty and "operation" in existing_df.columns:
+            existing_df = existing_df[existing_df["operation"] == operation_filter]
+        df_candidate = df_total
+        if operation_filter is not None and not df_candidate.empty and "operation" in df_candidate.columns:
+            df_candidate = df_candidate[df_candidate["operation"] == operation_filter]
+        df_summary_new = _filter_new_unique_properties(existing_df, df_candidate)
+        skipped = len(df_candidate) - len(df_summary_new)
+        print(f"   • Nuevas propiedades únicas: {len(df_summary_new)} (descartadas por duplicado/existente: {skipped})")
+
     df_final = update_csv(
         csv_path,
         df_total,
         operation_filter=operation_filter,
-        unique_properties=location.get("unique_properties", False)
+        unique_properties=unique_properties
     )
     print(f"   • CSV actualizado en '{csv_path}' con {len(df_final)} filas acumuladas.")
 
     if geojson_path and not df_total.empty:
         df_final = assign_cusec_to_csv(csv_path, geojson_path)
 
-    summary_message = create_summary_message(name, csv_path, df_total, df_final)
+    summary_message = create_summary_message(name, csv_path, df_summary_new, df_final)
     send_telegram_message(summary_message)
 
 
